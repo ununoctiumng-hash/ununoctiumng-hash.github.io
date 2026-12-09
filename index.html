@@ -79,8 +79,15 @@
   </p>
 </main>
 
+<script type="importmap">
+{ "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
 <script type="module">
-import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js';
+import * as THREE from 'three';
+import { XRControllerModelFactory } from 'three/addons/webxr/XRControllerModelFactory.js';
 
 // MATH-BEGIN
 const HPMath = (() => {
@@ -253,6 +260,22 @@ const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerH
 const grid = new THREE.GridHelper(6, 60, 0x3a5f88, 0x23303f);
 grid.position.y = -1.0;
 scene.add(grid);
+// Lights for the controller models (they use lit materials and would render black without them).
+scene.add(new THREE.HemisphereLight(0xffffff, 0x445566, 2.0));
+const sun = new THREE.DirectionalLight(0xffffff, 1.5);
+sun.position.set(0.5, 1, 0.8);
+scene.add(sun);
+
+// Controller models: Meta's own models from the WebXR input-profiles library, matched automatically.
+// Each also gets a small axes marker (red = x, green = y, blue = z) that shows even if a model fails to load.
+const modelFactory = new XRControllerModelFactory();
+const controllerGrips = [0, 1].map(i => {
+  const grip = renderer.xr.getControllerGrip(i);
+  try { grip.add(modelFactory.createControllerModel(grip)); } catch (e) { /* axes still show */ }
+  grip.add(new THREE.AxesHelper(0.04));
+  scene.add(grip);
+  return grip;
+});
 
 const refGroup = new THREE.Group();     // things expressed in the point frame
 refGroup.matrixAutoUpdate = false;
