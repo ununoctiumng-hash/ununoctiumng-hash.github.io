@@ -1,0 +1,671 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Probe calibration test</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; font: 16px/1.45 system-ui, -apple-system, Segoe UI, sans-serif; background: #15171a; color: #e8e8e8; }
+  main { max-width: 860px; margin: 0 auto; padding: 24px 20px 64px; }
+  h1 { font-size: 26px; margin: 0 0 4px; }
+  h2 { font-size: 19px; margin: 30px 0 10px; color: #9fd3ff; }
+  h3 { font-size: 16px; margin: 18px 0 6px; }
+  .muted { color: #9aa0a6; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 18px; }
+  @media (max-width: 620px) { .grid { grid-template-columns: 1fr; } }
+  label { display: flex; flex-direction: column; font-size: 14px; color: #c9cdd2; gap: 4px; }
+  input, select { font: inherit; padding: 8px 10px; background: #22262b; color: #fff; border: 1px solid #3a4048; border-radius: 6px; }
+  button { font: inherit; padding: 12px 18px; border-radius: 8px; border: 0; background: #2d6cdf; color: #fff; cursor: pointer; margin: 4px 6px 4px 0; }
+  button.secondary { background: #353b44; }
+  button.danger { background: #8a2e2e; }
+  button:disabled { opacity: .45; cursor: default; }
+  .panel { padding: 10px 12px; background: #22262b; border-radius: 8px; margin: 12px 0; }
+  table { border-collapse: collapse; font-size: 14px; margin: 6px 0; }
+  td, th { padding: 5px 12px 5px 0; text-align: left; vertical-align: top; border-bottom: 1px solid #2c3138; }
+  th { color: #9aa0a6; font-weight: 500; }
+  .ok { color: #7be08f; } .warn { color: #ffcc66; } .bad { color: #ff7b7b; }
+  .plots { display: flex; flex-wrap: wrap; gap: 10px; }
+  canvas.plot { background: #1b1e22; border-radius: 8px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Probe calibration test</h1>
+  <p class="muted">Quest 2 probe, pivot calibration block, repeatability. Controls are on the controller <b>without</b> the probe.</p>
+  <div id="status" class="panel">Checking WebXR support…</div>
+
+  <h2>Settings</h2>
+  <div class="grid">
+    <label>Probe controller (the one with the rod)
+      <select id="probeHand"><option value="right">Right</option><option value="left">Left</option></select></label>
+    <label>Coordinate frame for points
+      <select id="refMode">
+        <option value="headset">Headset (headset must not move)</option>
+        <option value="world">World / room</option>
+      </select></label>
+    <label>Averaging window before the trigger press (ms)
+      <input id="avgMs" type="number" min="150" max="2000" step="50" value="500"></label>
+    <label>Reject a point if the probe moved more than (mm RMS)
+      <input id="stillMm" type="number" min="0.1" max="5" step="0.1" value="1.0"></label>
+    <label>Spoken feedback
+      <select id="speech"><option value="on">On</option><option value="off">Off (beeps only)</option></select></label>
+    <label>Headset view
+      <select id="viewMode"><option value="vr">Virtual (dark room)</option><option value="ar">Passthrough</option></select></label>
+  </div>
+  <p>
+    <button id="enterBtn" disabled>Enter headset view</button>
+    <button class="secondary" id="testSound">Test sound and voice</button>
+  </p>
+
+  <h2>Controls (on the controller without the probe)</h2>
+  <table>
+    <tr><th>Trigger</th><td>Record a point: the probe position averaged over the moment <i>before</i> the press</td></tr>
+    <tr><th>A / X</th><td>Start / stop a pivot calibration run (tip in the seat, swirl the probe about 40° each way for 10–15 s)</td></tr>
+    <tr><th>B / Y</th><td>Undo the last point</td></tr>
+    <tr><th>Thumbstick click</th><td>Start a new test group</td></tr>
+    <tr><th>Grip</th><td>Speak the current group's results</td></tr>
+  </table>
+  <p class="muted">Sounds: rising beep = done, low buzz = rejected. Leave the headset view (Meta button → exit) to see the results below.</p>
+
+  <h2>Results</h2>
+  <div id="results" class="panel muted">No data yet.</div>
+  <div id="plots" class="plots"></div>
+  <p>
+    <button class="secondary" id="dlJson">Download everything (.json)</button>
+    <button class="secondary" id="dlCsv">Points (.csv)</button>
+    <button class="danger" id="clearPts">Clear points</button>
+    <button class="danger" id="clearCal">Clear calibrations</button>
+  </p>
+</main>
+
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js';
+
+// MATH-BEGIN
+const HPMath = (() => {
+  function dist3(a, b) { return Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]); }
+  function stats3(pts) {
+    const n = pts.length;
+    if (!n) return null;
+    const m = [0, 0, 0];
+    for (const p of pts) { m[0] += p[0]; m[1] += p[1]; m[2] += p[2]; }
+    m[0] /= n; m[1] /= n; m[2] /= n;
+    const v = [0, 0, 0];
+    let maxd = 0;
+    for (const p of pts) {
+      const dx = p[0] - m[0], dy = p[1] - m[1], dz = p[2] - m[2];
+      v[0] += dx * dx; v[1] += dy * dy; v[2] += dz * dz;
+      maxd = Math.max(maxd, Math.hypot(dx, dy, dz));
+    }
+    return { n, mean: m, std: v.map(x => Math.sqrt(x / n)), rms: Math.sqrt((v[0] + v[1] + v[2]) / n), max: maxd };
+  }
+  function solveLinear(A, b) {
+    const n = b.length, M = A.map((row, i) => row.slice().concat([b[i]]));
+    for (let c = 0; c < n; c++) {
+      let piv = c;
+      for (let r = c + 1; r < n; r++) if (Math.abs(M[r][c]) > Math.abs(M[piv][c])) piv = r;
+      if (Math.abs(M[piv][c]) < 1e-12) return null;
+      [M[c], M[piv]] = [M[piv], M[c]];
+      for (let r = c + 1; r < n; r++) { const f = M[r][c] / M[c][c]; for (let k = c; k <= n; k++) M[r][k] -= f * M[c][k]; }
+    }
+    const x = new Array(n).fill(0);
+    for (let r = n - 1; r >= 0; r--) { let s = M[r][n]; for (let k = r + 1; k < n; k++) s -= M[r][k] * x[k]; x[r] = s / M[r][r]; }
+    return x;
+  }
+  function quatToMat3([x, y, z, w]) {
+    return [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w),
+      2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w),
+      2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)];
+  }
+  // samples: [{R: row-major 3x3, p: [x,y,z]}] with the tip resting in one fixed seat.
+  // Least squares for R_i t + p_i = c: t = tip offset in the controller frame, c = seat position.
+  function pivotCalibrate(samples) {
+    const n = samples.length;
+    if (n < 6) return null;
+    const ATA = Array.from({ length: 6 }, () => new Array(6).fill(0)), ATb = new Array(6).fill(0);
+    for (const { R, p } of samples) for (let k = 0; k < 3; k++) {
+      const a = [R[3 * k], R[3 * k + 1], R[3 * k + 2], k === 0 ? -1 : 0, k === 1 ? -1 : 0, k === 2 ? -1 : 0], b = -p[k];
+      for (let i = 0; i < 6; i++) { ATb[i] += a[i] * b; for (let j = 0; j < 6; j++) ATA[i][j] += a[i] * a[j]; }
+    }
+    const x = solveLinear(ATA, ATb);
+    if (!x) return null;
+    const t = x.slice(0, 3), c = x.slice(3, 6);
+    const d = residuals(samples, t, c);
+    let maxAngle = 0;
+    const R0 = samples[0].R;
+    for (const { R } of samples) {
+      let tr = 0; for (let i = 0; i < 9; i++) tr += R0[i] * R[i];
+      maxAngle = Math.max(maxAngle, Math.acos(Math.max(-1, Math.min(1, (tr - 1) / 2))));
+    }
+    return { tip: t, pivot: c, rms: Math.sqrt(d.reduce((s, v) => s + v * v, 0) / n), max: Math.max(...d),
+      maxAngleDeg: maxAngle * 180 / Math.PI, n };
+  }
+  function residuals(samples, t, c) {
+    return samples.map(({ R, p }) => Math.hypot(...[0, 1, 2].map(k => R[3 * k] * t[0] + R[3 * k + 1] * t[1] + R[3 * k + 2] * t[2] + p[k] - c[k])));
+  }
+  // Drops samples where the tip slipped in the seat, then refits.
+  function pivotCalibrateRobust(samples) {
+    let used = samples, res = pivotCalibrate(used);
+    for (let iter = 0; res && iter < 5; iter++) {
+      const d = residuals(used, res.tip, res.pivot);
+      const med = d.slice().sort((a, b) => a - b)[Math.floor(d.length / 2)];
+      const keep = used.filter((_, i) => d[i] <= Math.max(3 * med, 0.001));
+      if (keep.length === used.length || keep.length < 50) break;
+      used = keep; res = pivotCalibrate(used);
+    }
+    if (res) res.rejected = samples.length - used.length;
+    return res;
+  }
+  return { dist3, stats3, solveLinear, quatToMat3, pivotCalibrate, pivotCalibrateRobust };
+})();
+// MATH-END
+
+// ---------- persistence ----------
+const store = {
+  get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
+  set(k, v) { try { localStorage.setItem(k, v); return true; } catch (e) { return false; } },
+  del(k) { try { localStorage.removeItem(k); } catch (e) { /* ignore */ } },
+};
+const KEY_SET = 'caltest.settings', KEY_DATA = 'caltest.data';
+const $ = id => document.getElementById(id);
+const SETTING_IDS = ['probeHand', 'refMode', 'avgMs', 'stillMm', 'speech', 'viewMode'];
+function readSettings() {
+  const s = {};
+  for (const id of SETTING_IDS) s[id] = $(id).type === 'number' ? parseFloat($(id).value) : $(id).value;
+  return s;
+}
+try {
+  const saved = JSON.parse(store.get(KEY_SET) || '{}');
+  for (const id of SETTING_IDS) if (saved[id] !== undefined) $(id).value = saved[id];
+} catch (e) { /* ignore */ }
+for (const id of SETTING_IDS) $(id).addEventListener('change', () => {
+  state.settings = readSettings(); store.set(KEY_SET, JSON.stringify(state.settings)); renderResults();
+});
+
+const state = { settings: readSettings(), calibs: [], activeCalib: null, points: [], group: 1, nextId: 1, nextCalId: 1,
+  created: new Date().toISOString() };
+try {
+  const d = JSON.parse(store.get(KEY_DATA) || 'null');
+  if (d) Object.assign(state, { calibs: d.calibs || [], activeCalib: d.activeCalib ?? null, points: d.points || [],
+    group: d.group || 1, nextId: d.nextId || 1, nextCalId: d.nextCalId || 1, created: d.created || state.created });
+} catch (e) { /* ignore */ }
+function dataObject() {
+  return { format: 'probe-caltest-1', created: state.created, saved: new Date().toISOString(),
+    units: 'metres in this file; the CSV is in millimetres', settings: state.settings, activeCalib: state.activeCalib,
+    calibs: state.calibs, points: state.points, group: state.group, nextId: state.nextId, nextCalId: state.nextCalId };
+}
+function autosave() {
+  if (!store.set(KEY_DATA, JSON.stringify(dataObject()))) {
+    const slim = dataObject();
+    slim.calibs = slim.calibs.map(({ samples, ...c }) => c);
+    store.set(KEY_DATA, JSON.stringify(slim));
+  }
+}
+const activeCal = () => state.calibs.find(c => c.id === state.activeCalib) || null;
+
+// ---------- feedback ----------
+let actx = null;
+function tone(freq, ms, vol = 0.18, when = 0) {
+  if (!actx) return;
+  try {
+    const o = actx.createOscillator(), g = actx.createGain(), t = actx.currentTime + when;
+    o.frequency.value = freq;
+    g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0001, t + ms / 1000);
+    o.connect(g).connect(actx.destination); o.start(t); o.stop(t + ms / 1000 + 0.02);
+  } catch (e) { /* ignore */ }
+}
+const sound = {
+  ok: () => { tone(880, 90); tone(1320, 120, 0.18, 0.1); },
+  start: () => tone(660, 250),
+  bad: () => { tone(220, 180); tone(180, 220, 0.18, 0.2); },
+  info: () => tone(990, 80),
+};
+function speak(text) {
+  if (state.settings.speech !== 'on') return;
+  try {
+    const synth = window.speechSynthesis;
+    if (!synth) return;
+    synth.cancel();
+    const u = new SpeechSynthesisUtterance(text);
+    u.rate = 1.1;
+    synth.speak(u);
+  } catch (e) { /* ignore */ }
+}
+let triggerSrc = null;
+function buzz(strength = 0.5, ms = 60) {
+  try { triggerSrc?.gamepad?.hapticActuators?.[0]?.pulse?.(strength, ms); } catch (e) { /* ignore */ }
+}
+const live = { msg: '', msgColor: '#fff', msgUntil: 0, probe: 'missing', trig: 'missing', jitterMm: null, calibN: 0 };
+function say(msg, color = '#ffffff', ms = 6000) { live.msg = msg; live.msgColor = color; live.msgUntil = performance.now() + ms; }
+const fmt = (v, d = 2) => Number(v).toFixed(d);
+
+// ---------- three.js scene ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setPixelRatio(window.devicePixelRatio);
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local');
+renderer.domElement.style.display = 'none';
+document.body.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.01, 50);
+const grid = new THREE.GridHelper(6, 60, 0x3a5f88, 0x23303f);
+grid.position.y = -1.0;
+scene.add(grid);
+
+const refGroup = new THREE.Group();     // things expressed in the point frame
+refGroup.matrixAutoUpdate = false;
+scene.add(refGroup);
+const GROUP_COLORS = [0x4fd1ff, 0xff5cf0, 0xffe14d, 0x7be08f, 0xff8a4d, 0xb08cff, 0x4dffd2, 0xff4d6a];
+const groupColor = g => GROUP_COLORS[(g - 1) % GROUP_COLORS.length];
+const MAXP = 4000;
+const ptMesh = new THREE.InstancedMesh(new THREE.SphereGeometry(1, 10, 8), new THREE.MeshBasicMaterial(), MAXP);
+ptMesh.count = 0; ptMesh.frustumCulled = false; ptMesh.setColorAt(0, new THREE.Color(0xffffff));
+refGroup.add(ptMesh);
+const tipMarker = new THREE.Mesh(new THREE.SphereGeometry(0.003, 16, 12), new THREE.MeshBasicMaterial({ color: 0xffffff }));
+scene.add(tipMarker);
+const probeLine = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]),
+  new THREE.LineBasicMaterial({ color: 0xffffff }));
+probeLine.frustumCulled = false;
+scene.add(probeLine);
+
+const hudCanvas = document.createElement('canvas');
+hudCanvas.width = 1024; hudCanvas.height = 560;
+const hudCtx = hudCanvas.getContext('2d');
+const hudTex = new THREE.CanvasTexture(hudCanvas);
+hudTex.colorSpace = THREE.SRGBColorSpace;
+const hud = new THREE.Mesh(new THREE.PlaneGeometry(0.36, 0.36 * 560 / 1024),
+  new THREE.MeshBasicMaterial({ map: hudTex, transparent: true, depthTest: false, depthWrite: false }));
+hud.renderOrder = 999;
+scene.add(hud);
+
+function refreshPoints() {
+  const m = new THREE.Matrix4(), mode = state.settings.refMode;
+  const pts = state.points.filter(p => p.refMode === mode).slice(-MAXP);
+  pts.forEach((p, i) => {
+    m.makeScale(0.0015, 0.0015, 0.0015); m.setPosition(p.tip[0], p.tip[1], p.tip[2]);
+    ptMesh.setMatrixAt(i, m); ptMesh.setColorAt(i, new THREE.Color(groupColor(p.group)));
+  });
+  ptMesh.count = pts.length;
+  ptMesh.instanceMatrix.needsUpdate = true;
+  if (ptMesh.instanceColor) ptMesh.instanceColor.needsUpdate = true;
+}
+
+// ---------- tracking ----------
+let viewerSpace = null, buf = [], calibRec = false, calibSamples = [], lastHud = 0;
+const prevPressed = {};
+const mP = new THREE.Matrix4(), mR = new THREE.Matrix4(), mRi = new THREE.Matrix4();
+const vTip = new THREE.Vector3(), vRef = new THREE.Vector3(), vGrip = new THREE.Vector3();
+const r6 = v => Math.round(v * 1e6) / 1e6;
+function poseRec(pose) {
+  if (!pose) return null;
+  const t = pose.transform;
+  return { p: [r6(t.position.x), r6(t.position.y), r6(t.position.z)],
+    q: [r6(t.orientation.x), r6(t.orientation.y), r6(t.orientation.z), r6(t.orientation.w)], emu: !!pose.emulatedPosition };
+}
+function tipOffset() { const c = activeCal(); return c ? c.tip : null; }
+
+function onFrame(time, frame) {
+  if (frame) { try { processFrame(time, frame); } catch (e) { say('Error: ' + e.message, '#ff7b7b', 10000); } }
+  renderer.render(scene, camera);
+}
+
+function processFrame(time, frame) {
+  const s = state.settings, base = renderer.xr.getReferenceSpace();
+  const trigHand = s.probeHand === 'right' ? 'left' : 'right';
+  let probeSrc = null;
+  triggerSrc = null;
+  for (const src of frame.session.inputSources) {
+    if (!src.gamepad || src.hand) continue;
+    if (src.handedness === s.probeHand) probeSrc = src;
+    else if (src.handedness === trigHand) triggerSrc = src;
+  }
+  live.trig = triggerSrc ? 'connected' : 'missing';
+  const pp = probeSrc && probeSrc.gripSpace ? frame.getPose(probeSrc.gripSpace, base) : null;
+  live.probe = !pp ? 'missing' : (pp.emulatedPosition ? 'estimated' : 'tracked');
+  const rp = s.refMode === 'headset' && viewerSpace ? frame.getPose(viewerSpace, base) : null;
+  const refOk = s.refMode === 'world' || (!!rp && !rp.emulatedPosition);
+  if (s.refMode === 'world') mR.identity(); else if (rp) mR.fromArray(rp.transform.matrix);
+  refGroup.matrix.copy(mR); refGroup.matrixWorldNeedsUpdate = true;
+  refGroup.visible = s.refMode === 'world' || !!rp;
+
+  const off = tipOffset();
+  tipMarker.visible = probeLine.visible = !!pp && !!off;
+  if (pp) {
+    mP.fromArray(pp.transform.matrix);
+    // Raw pose samples are kept for every frame so points can be recomputed with any calibration later.
+    let tip = null;
+    if (off && (s.refMode === 'world' || rp)) {
+      vTip.set(off[0], off[1], off[2]).applyMatrix4(mP);
+      vGrip.setFromMatrixPosition(mP);
+      tipMarker.position.copy(vTip);
+      const pos = probeLine.geometry.attributes.position;
+      pos.setXYZ(0, vGrip.x, vGrip.y, vGrip.z); pos.setXYZ(1, vTip.x, vTip.y, vTip.z); pos.needsUpdate = true;
+      mRi.copy(mR).invert();
+      vRef.copy(vTip).applyMatrix4(mRi);
+      tip = [vRef.x, vRef.y, vRef.z];
+    }
+    buf.push({ t: time, ok: !pp.emulatedPosition && refOk, tip, probe: poseRec(pp), ref: s.refMode === 'headset' ? poseRec(rp) : null });
+    if (calibRec && !pp.emulatedPosition) {
+      const t = pp.transform;
+      calibSamples.push({ t: time, p: [t.position.x, t.position.y, t.position.z],
+        q: [t.orientation.x, t.orientation.y, t.orientation.z, t.orientation.w] });
+      live.calibN = calibSamples.length;
+    }
+  }
+  while (buf.length && buf[0].t < time - 4000) buf.shift();
+
+  const gp = triggerSrc && triggerSrc.gamepad;
+  if (gp) handleButtons(time, gp);
+
+  const recent = buf.filter(x => x.t >= time - s.avgMs && x.ok && x.tip).map(x => x.tip);
+  const st = recent.length > 3 ? HPMath.stats3(recent) : null;
+  live.jitterMm = st ? st.rms * 1000 : null;
+  tipMarker.material.color.set(live.probe !== 'tracked' ? 0xff4d4d : (st && st.rms * 1000 < s.stillMm ? 0x7be08f : 0xffffff));
+
+  const xrCam = renderer.xr.getCamera();
+  hud.position.set(0, -0.08, -0.7).applyMatrix4(xrCam.matrixWorld);
+  hud.quaternion.setFromRotationMatrix(xrCam.matrixWorld);
+  if (time - lastHud > 120) { drawHud(); lastHud = time; }
+}
+
+function edge(gp, i, key) {
+  const now = !!(gp.buttons[i] && gp.buttons[i].pressed), was = !!prevPressed[key];
+  prevPressed[key] = now;
+  return now && !was;
+}
+function handleButtons(time, gp) {
+  if (edge(gp, 0, 'trigger')) recordPoint(time);
+  if (edge(gp, 4, 'a')) toggleCalibration(time);
+  if (edge(gp, 5, 'b')) undoLast();
+  if (edge(gp, 3, 'stick')) newGroup();
+  if (edge(gp, 1, 'grip')) speakGroup();
+}
+
+function groupStats(g) {
+  const pts = state.points.filter(p => p.group === g && p.refMode === state.settings.refMode);
+  return { pts, st: pts.length >= 2 ? HPMath.stats3(pts.map(p => p.tip)) : null };
+}
+
+function recordPoint(time) {
+  const s = state.settings;
+  if (calibRec) { say('Stop the calibration first (A/X)', '#ffcc66'); sound.bad(); speak('Calibrating. Press A to stop first.'); return; }
+  const cal = activeCal();
+  if (!cal) { say('Not calibrated yet: press A/X to calibrate', '#ff7b7b'); sound.bad(); buzz(1, 200); speak('Not calibrated.'); return; }
+  const end = time - 30, win = buf.filter(x => x.t >= end - s.avgMs && x.t <= end);
+  const reject = (why, spoken) => { say('Rejected: ' + why, '#ff7b7b'); sound.bad(); buzz(1, 200); speak(spoken); };
+  if (win.length < 5) return reject('not enough tracking samples', 'Rejected. No tracking.');
+  if (win.some(x => !x.ok || !x.tip)) return reject('tracking was estimated (probe not seen)', 'Rejected. Probe not seen.');
+  const st = HPMath.stats3(win.map(x => x.tip));
+  if (st.rms * 1000 > s.stillMm) return reject(`probe moved (${fmt(st.rms * 1000)} mm RMS)`, 'Rejected. Probe moved.');
+  const p = {
+    id: state.nextId++, group: state.group, unixMs: Date.now(), refMode: s.refMode, calibId: cal.id,
+    tipOffset: cal.tip.map(r6), tip: st.mean.map(r6), std: st.std.map(r6), rms: r6(st.rms), n: st.n,
+    samples: win.map(x => ({ t: Math.round(x.t * 10) / 10, ok: x.ok, probe: x.probe, ref: x.ref })),
+  };
+  state.points.push(p);
+  refreshPoints(); autosave();
+  sound.ok(); buzz(0.4, 50);
+  const { pts, st: gs } = groupStats(state.group);
+  if (gs) {
+    say(`Point ${pts.length} in group ${state.group}: spread ${fmt(gs.rms * 1000)} mm RMS, max ${fmt(gs.max * 1000)} mm`, '#7be08f');
+    speak(`${pts.length}. Spread ${fmt(gs.rms * 1000, 1)}.`);
+  } else {
+    say(`Point 1 in group ${state.group} recorded (${fmt(st.rms * 1000)} mm jitter)`, '#7be08f');
+    speak(`Group ${state.group}, point 1.`);
+  }
+}
+
+function undoLast() {
+  const p = state.points.pop();
+  if (!p) { say('Nothing to undo', '#ffcc66'); sound.bad(); return; }
+  refreshPoints(); autosave(); sound.info(); buzz(0.3, 40);
+  say(`Removed point #${p.id} (group ${p.group})`, '#ffcc66'); speak('Undone.');
+}
+
+function newGroup() {
+  const used = state.points.some(p => p.group === state.group);
+  if (used) state.group += 1;
+  sound.info(); buzz(0.4, 40);
+  say(`Group ${state.group} started`, '#4fd1ff'); speak(`Group ${state.group}.`);
+}
+
+function speakGroup() {
+  const { pts, st } = groupStats(state.group);
+  const txt = st ? `Group ${state.group}: ${pts.length} points, spread ${fmt(st.rms * 1000, 1)}, max ${fmt(st.max * 1000, 1)} millimetres.`
+    : `Group ${state.group}: ${pts.length} points.`;
+  say(txt, '#4fd1ff'); speak(txt); sound.info();
+}
+
+function toggleCalibration(time) {
+  if (!calibRec) {
+    calibRec = true; calibSamples = []; live.calibN = 0;
+    say('CALIBRATING: tip in the seat, swirl about 40° each way for 10–15 s, then press A/X', '#ffe14d', 60000);
+    sound.start(); buzz(0.5, 80); speak('Calibrating.');
+    return;
+  }
+  calibRec = false;
+  const t0 = calibSamples.length ? calibSamples[0].t + 400 : 0, t1 = calibSamples.length ? calibSamples[calibSamples.length - 1].t - 400 : 0;
+  const used = calibSamples.filter(x => x.t >= t0 && x.t <= t1);
+  if (used.length < 150) {
+    say(`Calibration too short (${used.length} usable frames). Swirl for 10–15 s.`, '#ff7b7b', 10000);
+    sound.bad(); buzz(1, 200); speak('Too short. Try again.');
+    return;
+  }
+  const res = HPMath.pivotCalibrateRobust(used.map(x => ({ R: HPMath.quatToMat3(x.q), p: x.p })));
+  if (!res) { say('Calibration failed: swirl in a wider cone', '#ff7b7b', 10000); sound.bad(); speak('Failed. Swirl wider.'); return; }
+  const cal = {
+    id: state.nextCalId++, time: new Date().toISOString(), probeHand: state.settings.probeHand,
+    tip: res.tip.map(r6), lengthMm: Math.round(Math.hypot(...res.tip) * 1e5) / 100,
+    rmsMm: Math.round(res.rms * 1e5) / 100, maxMm: Math.round(res.max * 1e5) / 100,
+    rangeDeg: Math.round(res.maxAngleDeg), used: res.n, rejected: res.rejected,
+    seat: res.pivot.map(r6),
+    samples: calibSamples.map(x => ({ t: Math.round(x.t * 10) / 10, p: x.p.map(r6), q: x.q.map(r6) })),
+  };
+  state.calibs.push(cal); state.activeCalib = cal.id; autosave();
+  const warn = [];
+  if (cal.rangeDeg < 30) warn.push('swirl was too narrow');
+  if (cal.rmsMm > 1.5) warn.push('high error');
+  say(`Calibration ${cal.id}: tip ${cal.lengthMm} mm, RMS ${cal.rmsMm} mm, range ${cal.rangeDeg}°` + (warn.length ? ' — ' + warn.join(', ') : ''),
+    warn.length ? '#ffcc66' : '#7be08f', 15000);
+  if (warn.length) sound.bad(); else sound.ok();
+  buzz(0.6, 100);
+  speak(`Calibration ${cal.id}. Error ${fmt(cal.rmsMm, 1)} millimetres.` + (warn.length ? ' Warning: ' + warn.join(', ') + '.' : ''));
+}
+
+function drawHud() {
+  const s = state.settings, c = hudCtx, W = hudCanvas.width, H = hudCanvas.height;
+  c.clearRect(0, 0, W, H);
+  c.fillStyle = 'rgba(12,14,18,0.8)'; c.beginPath(); c.roundRect(0, 0, W, H, 28); c.fill();
+  let y = 60;
+  const line = (txt, color = '#e8e8e8', size = 36) => { c.font = `${size}px system-ui, sans-serif`; c.fillStyle = color; c.fillText(txt, 32, y); y += size + 14; };
+  line(calibRec ? `CALIBRATING — ${live.calibN} frames` : `READY — group ${state.group}`, calibRec ? '#ffe14d' : '#4fd1ff', 46);
+  const col = st => st === 'tracked' || st === 'connected' ? '#7be08f' : (st === 'estimated' ? '#ffcc66' : '#ff7b7b');
+  c.font = '34px system-ui, sans-serif';
+  c.fillStyle = '#c9cdd2'; c.fillText('Probe:', 32, y); c.fillStyle = col(live.probe); c.fillText(live.probe, 150, y);
+  c.fillStyle = '#c9cdd2'; c.fillText('Trigger controller:', 400, y); c.fillStyle = col(live.trig); c.fillText(live.trig, 700, y);
+  y += 50;
+  const cal = activeCal();
+  line(cal ? `Calibration ${cal.id}: tip ${cal.lengthMm} mm, RMS ${cal.rmsMm} mm` : 'NOT CALIBRATED — press A/X', cal ? '#e8e8e8' : '#ffcc66', 34);
+  const { pts, st } = groupStats(state.group);
+  line(`Group ${state.group}: ${pts.length} pts` + (st ? `, spread ${fmt(st.rms * 1000)} mm RMS, max ${fmt(st.max * 1000)} mm` : ''), '#e8e8e8', 34);
+  line(`Live jitter: ${live.jitterMm == null ? '—' : fmt(live.jitterMm) + ' mm'}    (threshold ${s.stillMm} mm)`, '#c9cdd2', 32);
+  if (performance.now() < live.msgUntil) {
+    c.font = '32px system-ui, sans-serif'; c.fillStyle = live.msgColor;
+    let ln = '', yy = y;
+    for (const w of live.msg.split(' ')) {
+      const test = ln ? ln + ' ' + w : w;
+      if (c.measureText(test).width > W - 64 && ln) { c.fillText(ln, 32, yy); yy += 40; ln = w; } else ln = test;
+    }
+    if (ln) c.fillText(ln, 32, yy);
+  }
+  hudTex.needsUpdate = true;
+}
+
+// ---------- recompute with another calibration ----------
+function recompute(calId) {
+  const cal = state.calibs.find(c => c.id === calId);
+  if (!cal) return;
+  const off = new THREE.Vector3(...cal.tip), M = new THREE.Matrix4(), R = new THREE.Matrix4(), one = new THREE.Vector3(1, 1, 1);
+  for (const p of state.points) {
+    const tips = [];
+    for (const smp of p.samples || []) {
+      if (!smp.ok || !smp.probe) continue;
+      M.compose(new THREE.Vector3(...smp.probe.p), new THREE.Quaternion(...smp.probe.q), one);
+      const w = off.clone().applyMatrix4(M);
+      if (p.refMode === 'headset') {
+        if (!smp.ref) continue;
+        R.compose(new THREE.Vector3(...smp.ref.p), new THREE.Quaternion(...smp.ref.q), one).invert();
+        w.applyMatrix4(R);
+      }
+      tips.push([w.x, w.y, w.z]);
+    }
+    if (tips.length < 3) continue;
+    const st = HPMath.stats3(tips);
+    Object.assign(p, { tip: st.mean.map(r6), std: st.std.map(r6), rms: r6(st.rms), calibId: cal.id, tipOffset: cal.tip.map(r6) });
+  }
+  state.activeCalib = cal.id;
+  refreshPoints(); autosave(); renderResults();
+}
+
+// ---------- results page ----------
+function renderResults() {
+  const s = state.settings, el = $('results'), plots = $('plots');
+  plots.innerHTML = '';
+  if (!state.calibs.length && !state.points.length) { el.className = 'panel muted'; el.innerHTML = 'No data yet.'; return; }
+  el.className = 'panel';
+  let h = '';
+  if (state.calibs.length) {
+    h += '<h3>Calibration runs</h3><table><tr><th>#</th><th>Tip length</th><th>RMS</th><th>Max</th><th>Swirl range</th><th>Frames used / slipped</th><th></th></tr>';
+    for (const c of state.calibs) {
+      const q = c.rmsMm <= 0.7 ? 'ok' : (c.rmsMm <= 1.5 ? 'warn' : 'bad');
+      h += `<tr><td>${c.id}${c.id === state.activeCalib ? ' (active)' : ''}</td><td>${c.lengthMm} mm</td><td class="${q}">${c.rmsMm} mm</td><td>${c.maxMm} mm</td>` +
+        `<td class="${c.rangeDeg < 30 ? 'warn' : ''}">${c.rangeDeg}°</td><td>${c.used} / ${c.rejected}</td>` +
+        `<td>${c.id !== state.activeCalib ? `<button class="secondary" data-recalc="${c.id}">Use this one</button>` : ''}</td></tr>`;
+    }
+    h += '</table>';
+    if (state.calibs.length >= 2) {
+      const st = HPMath.stats3(state.calibs.map(c => c.tip));
+      h += `<p>Tip position spread between calibration runs: <b>${fmt(st.rms * 1000)} mm RMS</b>, max ${fmt(st.max * 1000)} mm from their average. ` +
+        `This is how repeatable the calibration itself is.</p>`;
+    }
+  }
+  const groups = [...new Set(state.points.filter(p => p.refMode === s.refMode).map(p => p.group))].sort((a, b) => a - b);
+  if (groups.length) {
+    h += `<h3>Test groups (frame: ${s.refMode})</h3><table><tr><th>Group</th><th>Points</th><th>Spread RMS</th><th>Max from mean</th><th>Std x / y / z</th><th>Avg jitter per point</th></tr>`;
+    for (const g of groups) {
+      const pts = state.points.filter(p => p.group === g && p.refMode === s.refMode);
+      const st = pts.length >= 2 ? HPMath.stats3(pts.map(p => p.tip)) : null;
+      const jit = pts.reduce((a, p) => a + p.rms, 0) / pts.length * 1000;
+      const mixed = new Set(pts.map(p => p.calibId)).size > 1;
+      const q = !st ? '' : (st.rms * 1000 <= 1 ? 'ok' : (st.rms * 1000 <= 2 ? 'warn' : 'bad'));
+      h += `<tr><td><span style="color:#${groupColor(g).toString(16).padStart(6, '0')}">●</span> ${g}${mixed ? ' <span class="warn">(mixed calibrations)</span>' : ''}</td>` +
+        `<td>${pts.length}</td><td class="${q}">${st ? fmt(st.rms * 1000) + ' mm' : '—'}</td><td>${st ? fmt(st.max * 1000) + ' mm' : '—'}</td>` +
+        `<td>${st ? st.std.map(v => fmt(v * 1000)).join(' / ') + ' mm' : '—'}</td><td>${fmt(jit)} mm</td></tr>`;
+      if (st) plots.appendChild(groupPlot(g, pts, st));
+    }
+    h += '</table><p class="muted">Spread = how far repeated touches of the same seat land from their average. ' +
+      'Green ≤ 1 mm, yellow ≤ 2 mm, red above. Jitter = noise within each half-second average.</p>';
+  }
+  const other = state.points.filter(p => p.refMode !== s.refMode).length;
+  if (other) h += `<p class="warn">${other} point(s) were recorded in the other coordinate frame and are hidden.</p>`;
+  el.innerHTML = h;
+  el.querySelectorAll('[data-recalc]').forEach(b => b.onclick = () => recompute(parseInt(b.dataset.recalc, 10)));
+}
+
+function groupPlot(g, pts, st) {
+  const wrap = document.createElement('div');
+  const cv = document.createElement('canvas');
+  cv.width = 420; cv.height = 230; cv.className = 'plot';
+  const c = cv.getContext('2d');
+  const dev = pts.map(p => [0, 1, 2].map(k => (p.tip[k] - st.mean[k]) * 1000));
+  const lim = Math.max(1, Math.ceil(Math.max(...dev.flat().map(Math.abs)) * 1.15));
+  const panels = [['x', 'y', 0, 1, 'front view'], ['x', 'z', 0, 2, 'top view']];
+  const col = '#' + groupColor(g).toString(16).padStart(6, '0');
+  c.font = '13px system-ui'; c.fillStyle = '#c9cdd2';
+  c.fillText(`Group ${g}: ${pts.length} points, ±${lim} mm`, 10, 18);
+  panels.forEach(([ax, ay, ia, ib, name], k) => {
+    const ox = 10 + k * 205, oy = 30, S = 190, cx = ox + S / 2, cy = oy + S / 2, sc = (S / 2) / lim;
+    c.strokeStyle = '#2c3138'; c.strokeRect(ox, oy, S, S);
+    c.beginPath(); c.moveTo(cx, oy); c.lineTo(cx, oy + S); c.moveTo(ox, cy); c.lineTo(ox + S, cy); c.stroke();
+    c.strokeStyle = '#3a4048'; c.beginPath(); c.arc(cx, cy, sc, 0, 2 * Math.PI); c.stroke();   // 1 mm circle
+    c.fillStyle = col;
+    for (const d of dev) { c.beginPath(); c.arc(cx + d[ia] * sc, cy - d[ib] * sc, 3, 0, 2 * Math.PI); c.fill(); }
+    c.fillStyle = '#9aa0a6'; c.fillText(`${name} (${ax}, ${ay})`, ox + 4, oy + S - 6);
+  });
+  wrap.appendChild(cv);
+  return wrap;
+}
+
+// ---------- export / clear ----------
+function download(name, text, type) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text], { type }));
+  a.download = name; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+const stamp = () => new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+const mm = v => (v * 1000).toFixed(4);
+function pointsCsv() {
+  const rows = ['id,group,frame,calib_id,x_mm,y_mm,z_mm,std_x_mm,std_y_mm,std_z_mm,jitter_rms_mm,n_frames,unix_ms'];
+  for (const p of state.points) rows.push([p.id, p.group, p.refMode, p.calibId, ...p.tip.map(mm), ...p.std.map(mm), mm(p.rms), p.n, p.unixMs].join(','));
+  return rows.join('\n') + '\n';
+}
+$('dlJson').onclick = () => download(`caltest_${stamp()}.json`, JSON.stringify(dataObject()), 'application/json');
+$('dlCsv').onclick = () => download(`caltest_points_${stamp()}.csv`, pointsCsv(), 'text/csv');
+$('clearPts').onclick = () => {
+  if (!state.points.length || !confirm(`Delete all ${state.points.length} points? Download them first if you need them.`)) return;
+  state.points = []; state.group = 1; state.nextId = 1; autosave(); refreshPoints(); renderResults();
+};
+$('clearCal').onclick = () => {
+  if (!state.calibs.length || !confirm(`Delete all ${state.calibs.length} calibration runs?`)) return;
+  state.calibs = []; state.activeCalib = null; autosave(); renderResults();
+};
+$('testSound').onclick = async () => {
+  state.settings = readSettings();
+  try { actx = actx || new (window.AudioContext || window.webkitAudioContext)(); await actx.resume(); } catch (e) { actx = null; }
+  sound.ok();
+  if (state.settings.speech === 'on' && !window.speechSynthesis) $('status').innerHTML += '<br><span class="warn">This browser has no speech; you will get beeps only.</span>';
+  speak('Sound check. Spread zero point five millimetres.');
+};
+
+// ---------- session ----------
+let arOK = false, vrOK = false;
+async function initXR() {
+  const st = $('status');
+  if (!window.isSecureContext) { st.innerHTML = '<span class="bad">Open this page over HTTPS (GitHub Pages) for WebXR to work.</span>'; }
+  if (!navigator.xr) { st.innerHTML += '<br><span class="bad">WebXR is not available here. Open this page in the Quest Browser.</span>'; return; }
+  arOK = await navigator.xr.isSessionSupported('immersive-ar').catch(() => false);
+  vrOK = await navigator.xr.isSessionSupported('immersive-vr').catch(() => false);
+  if (!arOK && !vrOK) { st.innerHTML = '<span class="bad">No immersive WebXR mode is supported.</span>'; return; }
+  st.innerHTML = '<span class="ok">WebXR ready.</span> Tap “Test sound and voice” once, then enter the headset view.';
+  $('enterBtn').disabled = false;
+}
+$('enterBtn').onclick = async () => {
+  state.settings = readSettings(); store.set(KEY_SET, JSON.stringify(state.settings));
+  try { actx = actx || new (window.AudioContext || window.webkitAudioContext)(); await actx.resume(); } catch (e) { actx = null; }
+  const wantAR = state.settings.viewMode === 'ar' && arOK;
+  try {
+    const session = await navigator.xr.requestSession(wantAR ? 'immersive-ar' : (vrOK ? 'immersive-vr' : 'immersive-ar'), { requiredFeatures: ['local'] });
+    grid.visible = !wantAR;
+    scene.background = wantAR ? null : new THREE.Color(0x101418);
+    renderer.setClearColor(0x000000, 0);
+    await renderer.xr.setSession(session);
+    viewerSpace = await session.requestReferenceSpace('viewer');
+    buf = []; calibRec = false;
+    refreshPoints();
+    const cal = activeCal();
+    say(cal ? `Ready. Calibration ${cal.id} is active. Group ${state.group}.` : 'Not calibrated: tip in the seat, press A/X on the trigger controller.', cal ? '#7be08f' : '#ffcc66', 10000);
+    speak(cal ? 'Ready.' : 'Ready. Not calibrated yet.');
+    session.addEventListener('end', () => { renderer.setAnimationLoop(null); calibRec = false; renderResults(); });
+    renderer.setAnimationLoop(onFrame);
+  } catch (e) {
+    $('status').innerHTML = `<span class="bad">Could not start the headset view: ${e.message}</span>`;
+  }
+};
+initXR();
+renderResults();
+</script>
+</body>
+</html>
